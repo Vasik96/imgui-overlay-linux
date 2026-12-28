@@ -4,8 +4,7 @@
 
 use anyhow::{anyhow, Result};
 use ash::{extensions::khr, vk, Device, Entry, Instance};
-use raw_window_handle::{HasRawDisplayHandle, HasRawWindowHandle};
-use winit::{dpi::PhysicalSize, window::Window};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 pub struct Vulkan {
     _entry: Entry,
@@ -30,16 +29,21 @@ pub struct Vulkan {
 }
 
 impl Vulkan {
-    pub unsafe fn new(window: &Window) -> Result<Self> {
+    /// The handles must stay valid until `destroy`. `size` is in physical pixels.
+    pub unsafe fn new(
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+        size: (u32, u32),
+    ) -> Result<Self> {
         let entry = Entry::load()?;
 
         // ---- instance -------------------------------------------------------
         let app_info = vk::ApplicationInfo::builder()
             .application_name(std::ffi::CStr::from_bytes_with_nul_unchecked(
-                b"imgui-x11-overlay\0",
+                b"imgui-overlay\0",
             ))
             .api_version(vk::make_api_version(0, 1, 0, 0));
-        let ext_names = ash_window::enumerate_required_extensions(window.raw_display_handle())?;
+        let ext_names = ash_window::enumerate_required_extensions(display)?;
         let instance_info = vk::InstanceCreateInfo::builder()
             .application_info(&app_info)
             .enabled_extension_names(ext_names);
@@ -49,8 +53,8 @@ impl Vulkan {
         let surface = ash_window::create_surface(
             &entry,
             &instance,
-            window.raw_display_handle(),
-            window.raw_window_handle(),
+            display,
+            window,
             None,
         )?;
         let surface_loader = khr::Surface::new(&entry, &instance);
@@ -81,7 +85,7 @@ impl Vulkan {
             }
         }
         let (_, physical_device, queue_family) =
-            best.ok_or_else(|| anyhow!("no Vulkan device can present to this X11 surface"))?;
+            best.ok_or_else(|| anyhow!("no Vulkan device can present to this Wayland surface"))?;
 
         // ---- logical device -------------------------------------------------
         let priorities = [1.0f32];
@@ -181,13 +185,13 @@ impl Vulkan {
             render_finished: Vec::new(),
             in_flight,
         };
-        this.create_swapchain(window.inner_size(), vk::SwapchainKHR::null())?;
+        this.create_swapchain(size, vk::SwapchainKHR::null())?;
         Ok(this)
     }
 
     unsafe fn create_swapchain(
         &mut self,
-        size: PhysicalSize<u32>,
+        size: (u32, u32),
         old: vk::SwapchainKHR,
     ) -> Result<()> {
         let caps = self
@@ -199,10 +203,10 @@ impl Vulkan {
         } else {
             vk::Extent2D {
                 width: size
-                    .width
+                    .0
                     .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
                 height: size
-                    .height
+                    .1
                     .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
             }
         };
@@ -227,7 +231,7 @@ impl Vulkan {
         }
 
         // This is what makes the overlay see-through. Needs an ARGB window visual
-        // (winit's `with_transparent(true)`) and a running compositing manager.
+        // (Wayland surfaces have alpha; the compositor blends premultiplied).
         let composite_alpha = [
             vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
             vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
@@ -307,7 +311,7 @@ impl Vulkan {
         }
     }
 
-    pub unsafe fn recreate_swapchain(&mut self, size: PhysicalSize<u32>) -> Result<()> {
+    pub unsafe fn recreate_swapchain(&mut self, size: (u32, u32)) -> Result<()> {
         self.device.device_wait_idle()?;
         self.destroy_swapchain_resources();
         let old = self.swapchain;

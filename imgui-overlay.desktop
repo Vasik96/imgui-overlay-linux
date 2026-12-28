@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=ImGui Overlay
+Comment=Dear ImGui overlay for Wayland
+Exec=/usr/local/bin/imgui-overlay
+Terminal=false
+Categories=Utility;

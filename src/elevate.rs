@@ -1,115 +1,109 @@
-//! Re-launches the program as root through the desktop's graphical authentication dialog
-//! (polkit, i.e. `pkexec`) when it was started as a normal user, e.g. by double-clicking it.
-//! Falls back to `sudo -E` when started from a terminal and `pkexec` is missing.
+//! The overlay always runs as root, because global hotkeys are read from `/dev/input`.
+//! Started as a normal user, it relaunches itself through `pkexec` (or `sudo` without it).
 //!
-//! `pkexec` wipes the environment, so the variables the overlay needs to reach the display
-//! (DISPLAY / XAUTHORITY / ...) and its own OVERLAY_* settings are passed explicitly.
+//! `pkexec` wipes the environment, so the few variables needed to reach the display are
+//! passed as `--env KEY=VALUE` arguments. The program is executed directly (not through
+//! `env`) so that the installed polkit policy matches it and the password dialog shows a
+//! readable message instead of a command line.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{bail, Result};
 
+/// Only these reach the root process. Deliberately no VK_*, LD_* or the like: they could
+/// make a root process load arbitrary libraries.
 const FORWARD_ENV: &[&str] = &[
-    "DISPLAY",
-    "XAUTHORITY",
     "WAYLAND_DISPLAY",
     "XDG_RUNTIME_DIR",
     "XDG_SESSION_TYPE",
     "XDG_CURRENT_DESKTOP",
+    "OVERLAY_SCALE",
 ];
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH").unwrap_or_default();
-    env::split_paths(&path)
-        .chain(["/usr/bin", "/bin", "/usr/local/bin"].map(PathBuf::from))
-        .map(|d| d.join(name))
+    ["/usr/bin", "/bin"]
+        .map(|d| PathBuf::from(d).join(name))
+        .into_iter()
         .find(|p| p.is_file())
 }
 
-fn kv(k: &str, v: &std::ffi::OsStr) -> OsString {
-    let mut s = OsString::from(k);
-    s.push("=");
-    s.push(v);
-    s
+fn is_root() -> bool {
+    (unsafe { libc::geteuid() }) == 0
+}
+
+/// Call first thing in `main`, before any thread exists.
+pub fn import_env() {
+    if !is_root() {
+        return;
+    }
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg != "--env" {
+            continue;
+        }
+        let Some(pair) = args.next() else { break };
+        let bytes = pair.into_vec();
+        let Some(eq) = bytes.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        let key = OsStr::from_bytes(&bytes[..eq]);
+        if FORWARD_ENV.iter().any(|k| key == *k) {
+            env::set_var(key, OsStr::from_bytes(&bytes[eq + 1..]));
+        }
+    }
+}
+
+/// The user who started the overlay (set by pkexec / sudo).
+pub fn user_id() -> u32 {
+    ["PKEXEC_UID", "SUDO_UID"]
+        .iter()
+        .find_map(|k| env::var(k).ok()?.parse().ok())
+        .unwrap_or_else(|| unsafe { libc::getuid() })
 }
 
 /// Returns `Ok(())` when already root. Otherwise replaces the process with the elevated
 /// copy and never returns (or returns an error if that was impossible).
 pub fn ensure_root() -> Result<()> {
-    if unsafe { libc::geteuid() } == 0 {
+    if is_root() {
         return Ok(());
     }
-    if env::var_os("OVERLAY_ELEVATED").is_some() {
-        eprintln!("warning: elevation did not give root privileges; input devices may be unavailable");
-        return Ok(());
-    }
-
     let exe = env::current_exe()?;
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-
-    let mut vars: Vec<OsString> = vec![kv("OVERLAY_ELEVATED", "1".as_ref())];
-    for k in FORWARD_ENV {
-        if let Some(v) = env::var_os(k) {
-            vars.push(kv(k, &v));
-        }
-    }
-    for (k, v) in env::vars_os() {
-        if let Some(k) = k.to_str() {
-            if k.starts_with("OVERLAY_") && k != "OVERLAY_ELEVATED" || k.starts_with("VK_") {
-                vars.push(kv(k, &v));
-            }
-        }
-    }
-    // Root's own home has no .Xauthority: point at the user's.
-    if env::var_os("XAUTHORITY").is_none() {
-        if let Some(home) = env::var_os("HOME") {
-            let p = PathBuf::from(home).join(".Xauthority");
-            if p.is_file() {
-                vars.push(kv("XAUTHORITY", p.as_os_str()));
-            }
+    let mut args: Vec<OsString> = Vec::new();
+    for key in FORWARD_ENV {
+        if let Some(value) = env::var_os(key) {
+            let mut pair = OsString::from(format!("{key}="));
+            pair.push(value);
+            args.push("--env".into());
+            args.push(pair);
         }
     }
 
     if let Some(pkexec) = find_in_path("pkexec") {
-        eprintln!("not root: asking for authentication (pkexec)...");
-        let err = Command::new(pkexec)
-            .arg("env")
-            .args(&vars)
-            .arg(&exe)
-            .args(&args)
-            .exec(); // only returns on failure
+        let err = Command::new(pkexec).arg(&exe).args(&args).exec(); // returns on failure
         eprintln!("pkexec failed to start: {err}");
-    }
-
-    if unsafe { libc::isatty(0) } == 1 {
+    } else if unsafe { libc::isatty(0) } == 1 {
         if let Some(sudo) = find_in_path("sudo") {
-            eprintln!("not root: re-running with sudo...");
-            let err = Command::new(sudo)
-                .arg("env")
-                .args(&vars)
-                .arg(&exe)
-                .args(&args)
-                .exec();
+            let err = Command::new(sudo).arg(&exe).args(&args).exec();
             eprintln!("sudo failed to start: {err}");
         }
     }
-
-    bail!("root privileges are required to read /dev/input; install polkit (pkexec) or run with sudo")
+    bail!("root is required to read /dev/input; install polkit (pkexec) or run with sudo")
 }
 
 /// When started from a file manager there is no terminal, so every message (including
-/// errors) would vanish. Send stdout/stderr to `/tmp/imgui-x11-overlay-<uid>.log` instead.
-/// Does nothing in a terminal, and in the elevated copy (which inherits the redirected fds).
+/// errors) would vanish. Send stdout/stderr to `/tmp/imgui-overlay-<uid>.log` instead.
+/// Does nothing in a terminal, or as root (which inherits the redirected fds).
 pub fn redirect_output_if_no_tty() {
     use std::os::fd::AsRawFd;
-    if env::var_os("OVERLAY_ELEVATED").is_some() || unsafe { libc::isatty(2) } == 1 {
+    if is_root() || unsafe { libc::isatty(2) } == 1 {
         return;
     }
-    let path = format!("/tmp/imgui-x11-overlay-{}.log", unsafe { libc::getuid() });
+    let path = format!("/tmp/imgui-overlay-{}.log", unsafe { libc::getuid() });
     if let Ok(f) = std::fs::OpenOptions::new()
         .create(true)
         .write(true)

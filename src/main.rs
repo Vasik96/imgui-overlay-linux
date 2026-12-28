@@ -1,409 +1,369 @@
-//! External Dear ImGui overlay for X11, rendered with Vulkan. Input comes from /dev/input.
+//! Dear ImGui overlay for Wayland, rendered with Vulkan.
 //!
-//! - transparent, borderless, always-on-top window covering the monitor
-//! - never takes focus and is fully click-through (the X server never sends it input)
-//! - needs root for /dev/input: when started as a normal user (e.g. double-clicked) it asks
-//!   for the password through the desktop's polkit dialog and relaunches itself (`elevate.rs`)
-//! - ALL input (hotkeys, mouse, wheel) is read from `/dev/input/event*` (evdev). Mice and
-//!   touchpads are grabbed and re-injected through uinput, so clicks on the overlay's own
-//!   windows are swallowed and never reach the apps underneath (works on X11 and Wayland)
-//! - pointer position: exact on a real X11 session (read from the X server), dead-reckoned
-//!   from the evdev deltas on Wayland (see `Pointer`)
-//! - shows the currently focused window (title, class, pid, geometry)
-//! - Insert toggles the menu, End quits (global hotkeys, work while other apps have focus)
+//! - transparent `wlr-layer-shell` surface on the overlay layer, covering one output
+//! - real pointer and keyboard events from the compositor on the interactive windows,
+//!   click-through everywhere else (`wayland.rs`)
+//! - runs as root (`elevate.rs`); global hotkeys from `/dev/input`, rebindable in the UI
+//! - shows the focused window (`toplevel.rs`)
+//! - by default Insert toggles the menu and End quits
 //!
 //! Env vars:
-//!   OVERLAY_SCALE=1.5            font scale (HiDPI)
-//!   OVERLAY_OVERRIDE_REDIRECT=1  bypass the window manager (stays above more things)
-//!   OVERLAY_POINTER_SPEED=1.0    multiplier for the dead-reckoned pointer (mouse and touchpad)
-//!   OVERLAY_POINTER_SYNC=0|1     force the X server position sync off/on (default: on for X11)
-//!   OVERLAY_NO_GRAB=1            don't grab mice (clicks then also reach the apps below)
+//!   OVERLAY_SCALE=1.5       extra UI text scale
 
 mod elevate;
 mod fonts;
+mod hotkeys;
+mod monitors;
 mod theme;
-mod evdev;
-mod focus;
+mod toplevel;
 mod vulkan;
-mod x11util;
+mod wayland;
 
 use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
-use imgui::{sys, Condition, Context, MouseButton, StyleColor, Ui, WindowFlags};
+use imgui::{sys, Condition, Context, MouseCursor, StyleColor, Ui, WindowFlags};
 use imgui_rs_vulkan_renderer::{Options, Renderer};
-use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
-use winit::{
-    dpi::{PhysicalPosition, PhysicalSize},
-    event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    platform::x11::{EventLoopBuilderExtX11, WindowBuilderExtX11, XWindowType},
-    window::{Window, WindowBuilder, WindowLevel},
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
+use smithay_client_toolkit::{
+    reexports::{
+        calloop::{
+            channel::{self, Event as ChannelEvent},
+            EventLoop,
+        },
+        calloop_wayland_source::WaylandSource,
+    },
+    seat::pointer::CursorIcon,
+    shell::WaylandSurface,
+};
+use wayland_client::{globals::registry_queue_init, Connection, Proxy};
 
-use evdev::{Button, Input, InputEvent, KEY_END, KEY_INSERT};
-use focus::{FocusInfo, FocusWatcher};
+use hotkeys::{Action, Hotkeys, ACTIONS};
+use toplevel::FocusInfo;
+use monitors::Choice;
 use vulkan::Vulkan;
-use x11util::{InputShape, PointerQuery};
+use wayland::{Monitor, Overlay};
 
-const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_millis(30);
+static STOP: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hotkey {
-    ToggleMenu, // Insert
-    Quit,       // End
-}
-
-/// Software mouse pointer in overlay-window pixels.
-///
-/// evdev reports *motion*, not where the compositor's cursor is. So we dead-reckon: start in
-/// the middle of the screen and integrate the deltas. Raw evdev deltas carry no pointer
-/// acceleration, so with an accelerating desktop the tracked position slowly drifts from
-/// the real cursor (a flat acceleration profile makes them match). Absolute devices
-/// (touchscreens, tablets, VM tablets) have no such problem.
-struct Pointer {
-    pos: [f32; 2],
-    speed: f32,
-}
-
-impl Pointer {
-    fn new(size: PhysicalSize<u32>) -> Self {
-        let speed = std::env::var("OVERLAY_POINTER_SPEED")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(1.0);
-        Self {
-            pos: [size.width as f32 / 2.0, size.height as f32 / 2.0],
-            speed,
-        }
-    }
-
-    fn clamp(&mut self, size: PhysicalSize<u32>) {
-        self.pos[0] = self.pos[0].clamp(0.0, (size.width as f32 - 1.0).max(0.0));
-        self.pos[1] = self.pos[1].clamp(0.0, (size.height as f32 - 1.0).max(0.0));
-    }
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
 }
 
 /// State shared with the UI code.
 struct UiState {
     fonts: fonts::Fonts,
     panel_alpha: f32,
+    hotkeys: Hotkeys,
+    monitors: Vec<Monitor>,
+    choice: Choice,
     quit: bool,
 }
 
-struct App {
-    // NOTE: `window` must outlive `vk` (the surface references it).
-    window: Window,
+/// Vulkan objects for one surface.
+struct Gfx {
     vk: Vulkan,
-    imgui: Context,
     renderer: Option<Renderer>,
-    watcher: FocusWatcher,
-    input: Input,
-    pointer: Pointer,
-    /// Real pointer position from the X server (X11 sessions only).
-    pointer_sync: Option<PointerQuery>,
-    input_shape: Option<InputShape>,
-    visible: bool,
-    ui_state: UiState,
-    focus: Option<FocusInfo>,
-    last_poll: Instant,
-    last_frame: Instant,
-    needs_recreate: bool,
+    size: (u32, u32),
+    out_of_date: bool,
 }
 
-impl App {
-    fn new(window: Window, xid: Option<u32>) -> Result<Self> {
-        let vk = unsafe { Vulkan::new(&window)? };
-
-        let mut imgui = Context::create();
-        imgui.set_ini_filename(None);
-        imgui.set_log_filename(None);
-        theme::apply_forest_green(imgui.style_mut());
-        let ui_fonts = fonts::load(&mut imgui); // before the renderer builds the atlas
-        if let Some(scale) = std::env::var("OVERLAY_SCALE")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-        {
-            imgui.io_mut().font_global_scale = scale;
+impl Drop for Gfx {
+    fn drop(&mut self) {
+        unsafe {
+            self.vk.wait_idle();
+            // The renderer owns Vulkan objects; drop it before the device goes away.
+            drop(self.renderer.take());
+            self.vk.destroy();
         }
-
-        let renderer = Renderer::with_default_allocator(
-            &vk.instance,
-            vk.physical_device,
-            vk.device.clone(),
-            vk.queue,
-            vk.command_pool,
-            vk.render_pass,
-            &mut imgui,
-            Some(Options {
-                in_flight_frames: 1,
-                ..Default::default()
-            }),
-        )
-        .map_err(|e| anyhow!("failed to create imgui renderer: {e:?}"))?;
-
-        let watcher = FocusWatcher::new().context("connecting to the X server")?;
-        // All input comes from /dev/input; needs root (or the `input` group).
-        let input = Input::new();
-        if input.device_count() == 0 {
-            eprintln!("warning: no input devices - hotkeys and mouse will not work");
-        }
-        let pointer = Pointer::new(window.inner_size());
-        let pointer_sync = match std::env::var("OVERLAY_POINTER_SYNC").ok().as_deref() {
-            Some("0") => false,
-            Some(_) => true,
-            None => !is_wayland_session(),
-        };
-        let pointer_sync = xid
-            .filter(|_| pointer_sync)
-            .and_then(|id| PointerQuery::new(id).ok());
-        if pointer_sync.is_none() {
-            eprintln!("note: pointer position is tracked from evdev deltas (may drift with pointer acceleration)");
-        }
-
-        // Click-through: the overlay window gets an EMPTY input region for good. Clicks go to
-        // the windows underneath; we see them through evdev instead.
-        let input_shape = xid.and_then(|id| match InputShape::new(id) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("warning: could not set X input shape: {e:#}");
-                None
-            }
-        });
-        if input_shape.is_none() {
-            // Fallback: fully click-through via winit (no interactive windows possible).
-            let _ = window.set_cursor_hittest(false);
-        }
-
-        Ok(Self {
-            window,
-            vk,
-            imgui,
-            renderer: Some(renderer),
-            watcher,
-            input,
-            pointer,
-            pointer_sync,
-            input_shape,
-            visible: true,
-            ui_state: UiState {
-                fonts: ui_fonts,
-                panel_alpha: 0.88,
-                quit: false,
-            },
-            focus: None,
-            last_poll: Instant::now() - FOCUS_POLL_INTERVAL,
-            last_frame: Instant::now(),
-            needs_recreate: false,
-        })
     }
+}
 
-    /// Feed one evdev event into the pointer / ImGui. Returns a hotkey if it was one.
-    fn handle_input(&mut self, ev: InputEvent) -> Option<Hotkey> {
-        let size = self.window.inner_size();
-        let speed = self.pointer.speed;
-        let mut moved = false;
+struct Painter {
+    /// Indexed like `Overlay::surfaces`. Must be cleared before the surfaces are.
+    gfx: Vec<Option<Gfx>>,
+    ui: UiState,
+    text_scale: f32,
+    /// Scale the font atlas was built for (the largest of all monitors).
+    atlas_scale: f64,
+    last_frame: Instant,
+    /// Smoothed frame time of the first surface, for the FPS counter.
+    frame_time: f32,
+    last_first: Instant,
+}
 
-        match ev {
-            InputEvent::Key { code, pressed: true } => match code {
-                KEY_INSERT => return Some(Hotkey::ToggleMenu),
-                KEY_END => return Some(Hotkey::Quit),
-                _ => {}
-            },
-            InputEvent::Key { .. } => {}
-            InputEvent::MouseMove { dx, dy } => {
-                self.pointer.pos[0] += dx * speed;
-                self.pointer.pos[1] += dy * speed;
-                moved = true;
+/// Rasterize the fonts at physical resolution while the UI keeps working in logical pixels.
+fn load_fonts(imgui: &mut Context, scale: f64, text_scale: f32) -> fonts::Fonts {
+    imgui.fonts().clear();
+    let loaded = fonts::load(imgui, scale as f32);
+    imgui.io_mut().font_global_scale = text_scale / scale as f32;
+    loaded
+}
+
+fn new_renderer(vk: &Vulkan, imgui: &mut Context) -> Result<Renderer> {
+    Renderer::with_default_allocator(
+        &vk.instance,
+        vk.physical_device,
+        vk.device.clone(),
+        vk.queue,
+        vk.command_pool,
+        vk.render_pass,
+        imgui,
+        Some(Options {
+            in_flight_frames: 1,
+            ..Default::default()
+        }),
+    )
+    .map_err(|e| anyhow!("failed to create imgui renderer: {e:?}"))
+}
+
+impl Painter {
+    /// Create or update the Vulkan side so it matches surface `index`.
+    fn sync(&mut self, app: &mut Overlay, index: usize) -> Result<()> {
+        let scale = app.surfaces.iter().map(|s| s.scale).fold(1.0, f64::max);
+        if scale != self.atlas_scale {
+            // Renderers hold a copy of the font texture: all of them must be rebuilt.
+            for gfx in self.gfx.iter_mut().flatten() {
+                unsafe { gfx.vk.wait_idle() };
+                drop(gfx.renderer.take());
             }
-            InputEvent::PadMove { dx, dy } => {
-                // A full swipe across the pad moves the pointer ~60% of the screen width.
-                let k = size.width as f32 * 0.6 * speed;
-                self.pointer.pos[0] += dx * k;
-                self.pointer.pos[1] += dy * k;
-                moved = true;
-            }
-            InputEvent::Absolute { x, y } => {
-                self.pointer.pos = [x * size.width as f32, y * size.height as f32];
-                moved = true;
-            }
-            InputEvent::Button { button, pressed } => {
-                if self.visible {
-                    let b = match button {
-                        Button::Left => MouseButton::Left,
-                        Button::Right => MouseButton::Right,
-                        Button::Middle => MouseButton::Middle,
-                        Button::Back => MouseButton::Extra1,
-                        Button::Forward => MouseButton::Extra2,
-                    };
-                    self.imgui.io_mut().add_mouse_button_event(b, pressed);
-                }
-            }
-            InputEvent::Wheel { x, y } => {
-                if self.visible {
-                    self.imgui.io_mut().add_mouse_wheel_event([x, y]);
-                }
-            }
+            self.ui.fonts = load_fonts(&mut app.imgui, scale, self.text_scale);
+            self.atlas_scale = scale;
         }
 
-        if moved {
-            self.pointer.clamp(size);
-            self.send_pointer();
+        let size = app.buffer_size(index);
+        self.gfx.resize_with(app.surfaces.len(), || None);
+        let slot = &mut self.gfx[index];
+        if slot.is_none() {
+            let mut display = WaylandDisplayHandle::empty();
+            display.display = app.conn.backend().display_ptr().cast();
+            let mut window = WaylandWindowHandle::empty();
+            window.surface = app.surfaces[index].layer.wl_surface().id().as_ptr().cast();
+            let vk = unsafe {
+                Vulkan::new(
+                    RawDisplayHandle::Wayland(display),
+                    RawWindowHandle::Wayland(window),
+                    size,
+                )?
+            };
+            *slot = Some(Gfx {
+                vk,
+                renderer: None,
+                size,
+                out_of_date: false,
+            });
         }
-        None
-    }
-
-    /// Tell ImGui where the pointer is (or that there is none while the menu is hidden).
-    fn send_pointer(&mut self) {
-        let p = if self.visible {
-            self.pointer.pos
-        } else {
-            [-f32::MAX, -f32::MAX]
-        };
-        self.imgui.io_mut().add_mouse_pos_event(p);
-    }
-
-    fn toggle_menu(&mut self) {
-        self.visible = !self.visible;
-        if !self.visible {
-            // Don't leave a button stuck down in ImGui.
-            let io = self.imgui.io_mut();
-            for b in [
-                MouseButton::Left,
-                MouseButton::Right,
-                MouseButton::Middle,
-                MouseButton::Extra1,
-                MouseButton::Extra2,
-            ] {
-                io.add_mouse_button_event(b, false);
-            }
+        let gfx = slot.as_mut().context("no Vulkan")?;
+        if gfx.size != size || gfx.out_of_date {
+            unsafe { gfx.vk.recreate_swapchain(size)? };
+            gfx.size = size;
+            gfx.out_of_date = false;
         }
-        self.send_pointer();
-    }
-
-    fn draw_frame(&mut self) -> Result<()> {
-        let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return Ok(());
-        }
-        if self.needs_recreate {
-            unsafe { self.vk.recreate_swapchain(size)? };
-            self.needs_recreate = false;
-        }
-
-        // Poll the focused window ~10x per second.
-        if self.visible && self.last_poll.elapsed() >= FOCUS_POLL_INTERVAL {
-            self.focus = self.watcher.query();
-            self.last_poll = Instant::now();
-        }
-
-        // Exact pointer position straight from the X server (X11 sessions).
-        if self.visible {
-            if let Some(p) = self.pointer_sync.as_ref().and_then(|q| q.position()) {
-                self.pointer.pos = p;
-                self.pointer.clamp(size);
-                let pos = self.pointer.pos;
-                self.imgui.io_mut().add_mouse_pos_event(pos);
-            }
-        }
-
-        // Per-frame ImGui IO.
-        let now = Instant::now();
-        let io = self.imgui.io_mut();
-        io.update_delta_time((now - self.last_frame).max(Duration::from_micros(100)));
-        io.display_size = [size.width as f32, size.height as f32];
-        self.last_frame = now;
-        let fps = io.framerate;
-        // Pointer over one of our interactive windows: swallow buttons/wheel (see evdev.rs).
-        let capture = self.visible && io.want_capture_mouse;
-        self.input.set_capture(capture);
-        // Without the exact X position our cursor may be off from the real one, so draw
-        // ImGui's own cursor while hovering - it shows what a click will hit.
-        io.mouse_draw_cursor = capture && self.pointer_sync.is_none();
-
-        let imgui = &mut self.imgui;
-        let renderer = self.renderer.as_mut().expect("renderer alive");
-        let focus = self.focus.as_ref();
-        let visible = self.visible;
-        let ui_state = &mut self.ui_state;
-
-        let out_of_date = unsafe {
-            self.vk.render(|cmd| {
-                let ui = imgui.new_frame();
-                if visible {
-                    build_ui(ui, ui_state, focus, fps);
-                }
-                let draw_data = imgui.render();
-                renderer
-                    .cmd_draw(cmd, draw_data)
-                    .map_err(|e| anyhow!("imgui draw failed: {e:?}"))?;
-                Ok(())
-            })?
-        };
-        if out_of_date {
-            self.needs_recreate = true;
-        }
-
-        // The whole overlay is click-through (cheap: only touches X about once a second).
-        if let Some(shape) = self.input_shape.as_mut() {
-            shape.set_regions(&[]);
+        if gfx.renderer.is_none() {
+            gfx.renderer = Some(new_renderer(&gfx.vk, &mut app.imgui)?);
         }
         Ok(())
     }
 
-    unsafe fn destroy(&mut self) {
-        self.vk.wait_idle();
-        // The renderer owns Vulkan objects; drop it before the device goes away.
-        drop(self.renderer.take());
-        self.vk.destroy();
+    /// Build one UI frame and render the part of it that surface `index` shows.
+    fn draw(&mut self, app: &mut Overlay, index: usize) -> Result<()> {
+        app.surfaces[index].redraw = false;
+        self.sync(app, index)?;
+        app.apply_scale(index);
+        app.repeat_keys();
+
+        let (width, height) = app.canvas_size(index);
+        let buffer = app.buffer_size(index);
+        let (surface_size, origin) = {
+            let s = &app.surfaces[index];
+            (s.size, s.origin)
+        };
+        let fb_scale = [
+            buffer.0 as f32 / surface_size.0 as f32,
+            buffer.1 as f32 / surface_size.1 as f32,
+        ];
+        let visible = app.visible;
+        let now = Instant::now();
+        let io = app.imgui.io_mut();
+        io.update_delta_time((now - self.last_frame).max(Duration::from_micros(100)));
+        io.display_size = [width as f32, height as f32];
+        io.display_framebuffer_scale = fb_scale;
+        self.last_frame = now;
+        if index == 0 {
+            let dt = (now - self.last_first).as_secs_f32().min(1.0);
+            self.frame_time += (dt - self.frame_time) * 0.05;
+            self.last_first = now;
+        }
+        let fps = 1.0 / self.frame_time.max(0.0001);
+        self.ui.monitors = app.monitors();
+
+        // Ask to be told when to draw the next frame. Committed by the present below.
+        let surface = &mut app.surfaces[index];
+        if visible && !surface.frame_pending {
+            let wl = surface.layer.wl_surface();
+            wl.frame(&app.qh, wl.clone());
+            surface.frame_pending = true;
+        }
+
+        let gfx = self.gfx[index].as_mut().context("no Vulkan")?;
+        let renderer = gfx.renderer.as_mut().context("no renderer")?;
+        let ui_state = &mut self.ui;
+        let mut drawn = false;
+        let out_of_date = unsafe {
+            gfx.vk.render(|cmd| {
+                drawn = true;
+                let focus = app.toplevels.focused.clone();
+                let home = app.home;
+                let mut rects = Vec::new();
+                let mut cursor = None;
+                let ui = app.imgui.new_frame();
+                if visible {
+                    build_ui(ui, ui_state, focus.as_ref(), fps, home, &mut rects);
+                    for r in &mut rects {
+                        r[0] -= origin.0;
+                        r[1] -= origin.1;
+                    }
+                    // Popups may extend past their window: take the whole screen meanwhile.
+                    if popup_open() {
+                        rects = vec![[0, 0, surface_size.0 as i32, surface_size.1 as i32]];
+                    }
+                    cursor = ui.mouse_cursor();
+                }
+                app.imgui.render();
+                let view = view_of_draw_data(origin, surface_size, fb_scale);
+                renderer
+                    .cmd_draw(cmd, view)
+                    .map_err(|e| anyhow!("imgui draw failed: {e:?}"))?;
+                // Both are applied by the commit that presenting does.
+                app.set_input_rects(index, rects);
+                app.set_cursor(cursor_icon(cursor));
+                Ok(())
+            })?
+        };
+        gfx.out_of_date = out_of_date;
+        if !drawn {
+            // Nothing was committed: try again with a fresh swapchain.
+            app.surfaces[index].frame_pending = false;
+            app.surfaces[index].redraw = true;
+        }
+        Ok(())
+    }
+}
+
+/// Move the finished frame so that canvas position `origin` is at the surface's top left.
+/// The renderer ignores `DisplayPos` in its projection, so the vertices are shifted instead.
+///
+/// # Safety
+/// Call only between `render()` and the next `new_frame()`.
+unsafe fn view_of_draw_data<'a>(
+    origin: (i32, i32),
+    size: (u32, u32),
+    fb_scale: [f32; 2],
+) -> &'a imgui::DrawData {
+    let data = sys::igGetDrawData();
+    (*data).DisplaySize = sys::ImVec2 {
+        x: size.0 as f32,
+        y: size.1 as f32,
+    };
+    (*data).FramebufferScale = sys::ImVec2 {
+        x: fb_scale[0],
+        y: fb_scale[1],
+    };
+    let (dx, dy) = (origin.0 as f32, origin.1 as f32);
+    if (dx, dy) != (0.0, 0.0) {
+        for i in 0..(*data).CmdListsCount as usize {
+            let list = *(*data).CmdLists.add(i);
+            for v in 0..(*list).VtxBuffer.Size as usize {
+                let vertex = &mut *(*list).VtxBuffer.Data.add(v);
+                vertex.pos.x -= dx;
+                vertex.pos.y -= dy;
+            }
+            for c in 0..(*list).CmdBuffer.Size as usize {
+                let command = &mut *(*list).CmdBuffer.Data.add(c);
+                command.ClipRect.x -= dx;
+                command.ClipRect.y -= dy;
+                command.ClipRect.z -= dx;
+                command.ClipRect.w -= dy;
+            }
+        }
+    }
+    &*(data as *const imgui::DrawData)
+}
+
+fn popup_open() -> bool {
+    let flags = sys::ImGuiPopupFlags_AnyPopupId | sys::ImGuiPopupFlags_AnyPopupLevel;
+    unsafe { sys::igIsPopupOpen(b"\0".as_ptr().cast(), flags as _) }
+}
+
+fn cursor_icon(cursor: Option<MouseCursor>) -> CursorIcon {
+    match cursor {
+        Some(MouseCursor::TextInput) => CursorIcon::Text,
+        Some(MouseCursor::ResizeAll) => CursorIcon::AllScroll,
+        Some(MouseCursor::ResizeNS) => CursorIcon::NsResize,
+        Some(MouseCursor::ResizeEW) => CursorIcon::EwResize,
+        Some(MouseCursor::ResizeNESW) => CursorIcon::NeswResize,
+        Some(MouseCursor::ResizeNWSE) => CursorIcon::NwseResize,
+        Some(MouseCursor::Hand) => CursorIcon::Pointer,
+        Some(MouseCursor::NotAllowed) => CursorIcon::NotAllowed,
+        _ => CursorIcon::Default,
     }
 }
 
 /// Window helper: like `ui.window(name).build(body)` with raw flags (needed for NO_INPUTS).
-fn overlay_window(
-    ui: &Ui,
-    name: &str,
-    pos: [f32; 2],
-    bg_alpha: f32,
-    flags: WindowFlags,
-    cond: Condition,
-    body: impl FnOnce(),
-) {
-    let _ = ui;
+fn overlay_window(name: &str, pos: [f32; 2], bg_alpha: f32, flags: WindowFlags, body: impl FnOnce()) {
     let name = CString::new(name).expect("window name must not contain NUL");
     unsafe {
         sys::igSetNextWindowPos(
             sys::ImVec2 { x: pos[0], y: pos[1] },
-            cond as sys::ImGuiCond,
+            Condition::Always as sys::ImGuiCond,
             sys::ImVec2 { x: 0.0, y: 0.0 },
         );
         sys::igSetNextWindowBgAlpha(bg_alpha);
-        let visible = sys::igBegin(
+        if sys::igBegin(
             name.as_ptr(),
             std::ptr::null_mut(),
             flags.bits() as sys::ImGuiWindowFlags,
-        );
-        if visible {
+        ) {
             body();
         }
         sys::igEnd();
     }
 }
 
-fn is_wayland_session() -> bool {
-    std::env::var("XDG_SESSION_TYPE").map_or(false, |t| t == "wayland")
-        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+/// Position and size of the window being built, rounded outwards.
+fn current_window_rect() -> [i32; 4] {
+    let mut pos = sys::ImVec2 { x: 0.0, y: 0.0 };
+    let mut size = sys::ImVec2 { x: 0.0, y: 0.0 };
+    unsafe {
+        sys::igGetWindowPos(&mut pos);
+        sys::igGetWindowSize(&mut size);
+    }
+    let (x, y) = (pos.x.floor(), pos.y.floor());
+    [
+        x as i32,
+        y as i32,
+        (pos.x + size.x - x).ceil() as i32,
+        (pos.y + size.y - y).ceil() as i32,
+    ]
 }
 
-fn build_ui(ui: &Ui, state: &mut UiState, focus: Option<&FocusInfo>, fps: f32) {
-    // --- Info panel: display only ---------------------------------------------------------
-    // NO_INPUTS: ImGui ignores the mouse here, so clicks pass through to the apps below.
+/// `rects` collects the areas that must receive pointer input.
+fn build_ui(
+    ui: &Ui,
+    state: &mut UiState,
+    focus: Option<&FocusInfo>,
+    fps: f32,
+    home: (i32, i32),
+    rects: &mut Vec<[i32; 4]>,
+) {
+    // --- Info panel: display only, clicks go through it ------------------------------------
     overlay_window(
-        ui,
         "##overlay",
-        [20.0, 20.0],
+        [home.0 as f32 + 20.0, home.1 as f32 + 20.0],
         state.panel_alpha,
         WindowFlags::NO_INPUTS
             | WindowFlags::NO_TITLE_BAR
@@ -413,11 +373,10 @@ fn build_ui(ui: &Ui, state: &mut UiState, focus: Option<&FocusInfo>, fps: f32) {
             | WindowFlags::ALWAYS_AUTO_RESIZE
             | WindowFlags::NO_SAVED_SETTINGS
             | WindowFlags::NO_FOCUS_ON_APPEARING,
-        Condition::Always,
         || {
             {
                 let _bold = ui.push_font(state.fonts.bold);
-                ui.text_colored(theme::ACCENT, "X11 ImGui Overlay (Vulkan)");
+                ui.text_colored(theme::ACCENT, "ImGui Overlay (Vulkan, Wayland)");
             }
             ui.text_disabled(format!("{fps:.0} FPS"));
             ui.separator();
@@ -430,43 +389,94 @@ fn build_ui(ui: &Ui, state: &mut UiState, focus: Option<&FocusInfo>, fps: f32) {
                     }
                     let _mono = ui.push_font(state.fonts.mono);
                     ui.text(format!("Title:    {}", truncate(&f.title, 80)));
-                    ui.text(format!("Class:    {} / {}", f.wm_instance, f.wm_class));
-                    ui.text(format!("XID:      0x{:08x}", f.window_id));
+                    ui.text(format!("App ID:   {}", f.app_id));
                     match (f.pid, f.process.as_deref()) {
                         (Some(pid), Some(name)) => ui.text(format!("Process:  {name} ({pid})")),
                         (Some(pid), None) => ui.text(format!("PID:      {pid}")),
-                        _ => ui.text("Process:  unknown"),
+                        _ => {}
                     }
-                    ui.text(format!(
-                        "Geometry: {}x{} @ {},{}",
-                        f.width, f.height, f.x, f.y
-                    ));
+                    if let Some((x, y, w, h)) = f.geometry {
+                        ui.text(format!("Geometry: {w}x{h} @ {x},{y}"));
+                    }
                 }
                 None => ui.text("No focused window"),
             }
             ui.separator();
-            ui.text_disabled("Insert: hide menu    End: quit");
+            ui.text_disabled(format!(
+                "{}: hide menu    {}: quit",
+                state.hotkeys.binding(0).name(),
+                state.hotkeys.binding(1).name()
+            ));
         },
     );
 
-    // --- Example interactive window: draggable, collapsible, driven by the evdev pointer --
-    // Clicks on this window are swallowed (evdev grab), they don't reach the apps below.
-    ui.window("Controls")
-        .position([20.0, 280.0], Condition::FirstUseEver)
-        .bg_alpha(0.90)
-        .always_auto_resize(true)
-        .save_settings(false)
-        .focus_on_appearing(false)
-        .build(|| {
-            ui.slider("Panel opacity", 0.1, 1.0, &mut state.panel_alpha);
-            // red "danger" button, like the delete buttons in the reference theme
-            let _b = ui.push_style_color(StyleColor::Button, [0.45, 0.14, 0.14, 1.0]);
-            let _bh = ui.push_style_color(StyleColor::ButtonHovered, [0.60, 0.20, 0.20, 1.0]);
-            let _ba = ui.push_style_color(StyleColor::ButtonActive, [0.72, 0.26, 0.26, 1.0]);
-            if ui.button("Quit overlay") {
-                state.quit = true;
+    // --- Example interactive window: draggable and collapsible ------------------------------
+    // Raw begin/end so the rect is also known while the window is collapsed to its title bar.
+    unsafe {
+        sys::igSetNextWindowPos(
+            sys::ImVec2 {
+                x: home.0 as f32 + 20.0,
+                y: home.1 as f32 + 280.0,
+            },
+            Condition::FirstUseEver as sys::ImGuiCond,
+            sys::ImVec2 { x: 0.0, y: 0.0 },
+        );
+        sys::igSetNextWindowBgAlpha(0.90);
+    }
+    let flags = WindowFlags::ALWAYS_AUTO_RESIZE
+        | WindowFlags::NO_SAVED_SETTINGS
+        | WindowFlags::NO_FOCUS_ON_APPEARING;
+    let open = unsafe {
+        sys::igBegin(
+            b"Controls\0".as_ptr().cast(),
+            std::ptr::null_mut(),
+            flags.bits() as sys::ImGuiWindowFlags,
+        )
+    };
+    if open {
+        ui.slider("Panel opacity", 0.1, 1.0, &mut state.panel_alpha);
+        ui.separator();
+        ui.text("Hotkeys");
+        let capturing = state.hotkeys.capturing();
+        for (index, (_, id, label)) in ACTIONS.iter().enumerate() {
+            let key = if capturing == Some(index) {
+                "Press a key (Esc cancels)".to_string()
+            } else {
+                state.hotkeys.binding(index).name()
+            };
+            ui.align_text_to_frame_padding();
+            ui.text(label);
+            ui.same_line_with_pos(100.0);
+            if ui.button(format!("{key}##{id}")) {
+                state.hotkeys.capture(Some(index));
             }
-        });
+        }
+        if ui.button("Reset hotkeys") {
+            state.hotkeys.reset();
+        }
+        ui.separator();
+        ui.text("Monitor");
+        let mut options = vec![(Choice::Auto, "Automatic".to_string())];
+        for m in &state.monitors {
+            options.push((Choice::Output(m.name.clone()), m.label.clone()));
+        }
+        options.push((Choice::All, "All monitors".to_string()));
+        for (choice, label) in options {
+            if ui.radio_button_bool(&label, state.choice == choice) {
+                state.choice = choice;
+            }
+        }
+        ui.separator();
+        // red "danger" button, like the delete buttons in the reference theme
+        let _b = ui.push_style_color(StyleColor::Button, [0.45, 0.14, 0.14, 1.0]);
+        let _bh = ui.push_style_color(StyleColor::ButtonHovered, [0.60, 0.20, 0.20, 1.0]);
+        let _ba = ui.push_style_color(StyleColor::ButtonActive, [0.72, 0.26, 0.26, 1.0]);
+        if ui.button("Quit overlay") {
+            state.quit = true;
+        }
+    }
+    rects.push(current_window_rect());
+    unsafe { sys::igEnd() };
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -479,98 +489,122 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn main() -> Result<()> {
-    // No terminal (double-clicked)? Keep messages in /tmp/imgui-x11-overlay-<uid>.log.
-    elevate::redirect_output_if_no_tty();
-    // Not root (e.g. double-clicked)? Ask for authentication and relaunch as root.
-    elevate::ensure_root()?;
+fn run() -> Result<()> {
+    let mut event_loop: EventLoop<Overlay> = EventLoop::try_new()?;
 
-    // Force the X11 backend (works under XWayland too). Under sudo, DISPLAY and XAUTHORITY
-    // must survive: use `sudo -E` (or `sudo env DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY ...`).
-    let event_loop = EventLoopBuilder::new()
-        .with_x11()
-        .build()
-        .context("creating X11 event loop (is DISPLAY set?)")?;
+    let uid = elevate::user_id();
+    let _lock = hotkeys::single_instance(uid)?;
+    let (tx, rx) = channel::channel();
+    let hotkeys = hotkeys::setup(uid, tx)?;
 
-    // Cover the primary monitor.
-    let (pos, size) = event_loop
-        .primary_monitor()
-        .map(|m| (m.position(), m.size()))
-        .unwrap_or((PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080)));
+    let conn = Connection::connect_to_env()
+        .context("cannot connect to Wayland (is WAYLAND_DISPLAY set?)")?;
+    let (globals, queue) = registry_queue_init::<Overlay>(&conn)?;
+    let qh = queue.handle();
 
-    let mut builder = WindowBuilder::new()
-        .with_title("imgui-overlay")
-        .with_transparent(true) // picks an ARGB visual on X11
-        .with_decorations(false)
-        .with_resizable(false)
-        .with_active(false) // don't steal focus
-        .with_window_level(WindowLevel::AlwaysOnTop)
-        .with_position(pos)
-        .with_inner_size(size)
-        .with_x11_window_type(vec![XWindowType::Notification])
-        .with_name("imgui-overlay", "imgui-overlay");
-    if std::env::var_os("OVERLAY_OVERRIDE_REDIRECT").is_some() {
-        builder = builder.with_override_redirect(true);
-    }
-    let window = builder.build(&event_loop)?;
+    let mut imgui = Context::create();
+    imgui.set_ini_filename(None);
+    imgui.set_log_filename(None);
+    theme::apply_forest_green(imgui.style_mut());
+    let text_scale = std::env::var("OVERLAY_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.0);
+    let fonts = load_fonts(&mut imgui, 1.0, text_scale);
 
-    // Never take focus / keep above everything / hide from taskbar.
-    let xid = match window.raw_window_handle() {
-        RawWindowHandle::Xlib(h) => Some(h.window as u32),
-        RawWindowHandle::Xcb(h) => Some(h.window),
-        _ => None,
+    let choice = monitors::load(uid);
+    let mut app = Overlay::new(&conn, &globals, &qh, imgui, choice.clone())?;
+    let handle = event_loop.handle();
+    WaylandSource::new(conn.clone(), queue)
+        .insert(handle.clone())
+        .map_err(|e| anyhow!("event loop: {e}"))?;
+    handle
+        .insert_source(rx, |event, _, app: &mut Overlay| match event {
+            ChannelEvent::Msg(Action::ToggleMenu) => app.toggle_menu(),
+            ChannelEvent::Msg(Action::Quit) => STOP.store(true, Ordering::Relaxed),
+            ChannelEvent::Closed => {}
+        })
+        .map_err(|e| anyhow!("event loop: {e}"))?;
+
+    // Learn about outputs before picking one.
+    event_loop.dispatch(Duration::from_millis(100), &mut app)?;
+    app.create_surfaces();
+
+    let mut painter = Painter {
+        gfx: Vec::new(),
+        ui: UiState {
+            fonts,
+            panel_alpha: 0.88,
+            hotkeys: hotkeys.clone(),
+            monitors: Vec::new(),
+            choice,
+            quit: false,
+        },
+        text_scale,
+        atlas_scale: 1.0,
+        last_frame: Instant::now(),
+        frame_time: 1.0 / 60.0,
+        last_first: Instant::now(),
     };
-    match xid {
-        Some(id) => {
-            if let Err(e) = x11util::apply_overlay_hints(id) {
-                eprintln!("warning: could not apply X11 window hints: {e:#}");
+
+    let result = loop {
+        // The timeout only bounds how late a SIGINT/SIGTERM is noticed.
+        if let Err(e) = event_loop.dispatch(Duration::from_millis(200), &mut app) {
+            break Err(e.into());
+        }
+        if STOP.load(Ordering::Relaxed) || painter.ui.quit {
+            break Ok(());
+        }
+        if painter.ui.choice != app.choice {
+            app.choice = painter.ui.choice.clone();
+            monitors::save(uid, &app.choice);
+            app.rebuild = true;
+        }
+        if app.rebuild || app.layout_changed() {
+            painter.gfx.clear(); // before the surfaces they draw to
+            app.surfaces.clear();
+            // Don't spin if the compositor keeps closing them.
+            std::thread::sleep(Duration::from_millis(200));
+            app.create_surfaces();
+            continue;
+        }
+        if !app.visible {
+            painter.ui.hotkeys.capture(None);
+        }
+        // A canvas over several monitors is only complete once all are configured.
+        if app.surfaces.iter().any(|s| s.size.0 == 0) {
+            continue;
+        }
+        let mut failed = None;
+        for i in 0..app.surfaces.len() {
+            let s = &app.surfaces[i];
+            // While hidden, draw once (to clear the screen) without waiting for a callback.
+            if s.redraw && (!s.frame_pending || !app.visible) {
+                if let Err(e) = painter.draw(&mut app, i) {
+                    failed = Some(e);
+                    break;
+                }
             }
         }
-        None => eprintln!("warning: not an X11 window, hints not applied"),
+        if let Some(e) = failed {
+            break Err(e);
+        }
+    };
+
+    // Vulkan must go before the surfaces it draws to.
+    painter.gfx.clear();
+    app.surfaces.clear();
+    result
+}
+
+fn main() -> Result<()> {
+    elevate::import_env();
+    // No terminal (double-clicked)? Keep messages in /tmp/imgui-overlay-<uid>.log.
+    elevate::redirect_output_if_no_tty();
+    elevate::ensure_root()?; // replaces the process when not root
+    let handler: extern "C" fn(libc::c_int) = on_signal;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
     }
-
-    let mut app = App::new(window, xid)?;
-
-    event_loop.run(move |event, elwt| {
-        elwt.set_control_flow(ControlFlow::Poll);
-        match event {
-            Event::WindowEvent { event, .. } => {
-                match event {
-                    WindowEvent::CloseRequested => elwt.exit(),
-                    WindowEvent::Resized(_) => app.needs_recreate = true,
-                    WindowEvent::RedrawRequested => {
-                        if let Err(e) = app.draw_frame() {
-                            eprintln!("render error: {e:?}");
-                            elwt.exit();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Event::AboutToWait => {
-                for ev in app.input.poll() {
-                    match app.handle_input(ev) {
-                        Some(Hotkey::ToggleMenu) => app.toggle_menu(),
-                        Some(Hotkey::Quit) => elwt.exit(),
-                        None => {}
-                    }
-                }
-                if app.ui_state.quit {
-                    elwt.exit();
-                }
-                if !app.visible {
-                    // Nothing to show: idle at ~30 fps (still polling the hotkeys).
-                    elwt.set_control_flow(ControlFlow::WaitUntil(
-                        Instant::now() + HIDDEN_FRAME_INTERVAL,
-                    ));
-                }
-                app.window.request_redraw();
-            }
-            Event::LoopExiting => unsafe { app.destroy() },
-            _ => {}
-        }
-    })?;
-
-    // Vulkan objects were released in LoopExiting; make sure nothing keeps the process alive.
-    std::process::exit(0);
+    run()
 }

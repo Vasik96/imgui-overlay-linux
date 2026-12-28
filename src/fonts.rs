@@ -58,22 +58,23 @@ fn config(ranges: &'static [u32]) -> FontConfig {
 }
 
 /// Loads all fonts; the first one (regular) becomes ImGui's default font.
-pub fn load(ctx: &mut Context) -> Fonts {
+/// `scale` is the output scale: glyphs are rasterized at physical resolution.
+pub fn load(ctx: &mut Context, scale: f32) -> Fonts {
     let fonts = ctx.fonts();
     let regular = fonts.add_font(&[FontSource::TtfData {
         data: SANS_REGULAR,
-        size_pixels: SANS_SIZE,
+        size_pixels: (SANS_SIZE * scale).round(),
         config: Some(config(GLYPHS)),
     }]);
     // `bold` is the title font (SemiBold is enough contrast and looks less heavy than Bold)
     let bold = fonts.add_font(&[FontSource::TtfData {
         data: SANS_SEMIBOLD,
-        size_pixels: SANS_SIZE,
+        size_pixels: (SANS_SIZE * scale).round(),
         config: Some(config(GLYPHS)),
     }]);
     let mono = fonts.add_font(&[FontSource::TtfData {
         data: MONO_REGULAR,
-        size_pixels: MONO_SIZE,
+        size_pixels: (MONO_SIZE * scale).round(),
         config: Some(config(GLYPHS)),
     }]);
     Fonts {

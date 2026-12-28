@@ -1,24 +1,27 @@
 #!/bin/sh
-# Builds (if needed), installs the binary to ~/.local/bin and creates a launcher that
-# file managers and app menus can double-click / start (no terminal needed).
+# Run as your normal user. Builds, then uses sudo to install the binary and the polkit policy
+# (both must be root-owned), and adds the launcher to your app menu.
 set -e
 cd "$(dirname "$0")"
-BIN=target/release/imgui-x11-overlay
-[ -x "$BIN" ] || cargo build --release
+if [ "$(id -u)" = 0 ]; then
+    echo "Run ./install.sh without sudo; it asks for it when needed." >&2
+    exit 1
+fi
+cargo build --release
 
-install -Dm755 "$BIN" "$HOME/.local/bin/imgui-x11-overlay"
+sudo install -Dm755 target/release/imgui-overlay /usr/local/bin/imgui-overlay
+sudo install -Dm644 io.github.vasik96.imgui-overlay.policy \
+    /usr/share/polkit-1/actions/io.github.vasik96.imgui-overlay.policy
+
 APPS="$HOME/.local/share/applications"
+DESK="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
 mkdir -p "$APPS"
-sed "s|@EXEC@|$HOME/.local/bin/imgui-x11-overlay|" imgui-x11-overlay.desktop > "$APPS/imgui-x11-overlay.desktop"
-chmod +x "$APPS/imgui-x11-overlay.desktop"
+install -m755 imgui-overlay.desktop "$APPS/imgui-overlay.desktop"
+
+# Remove older per-user installs.
+rm -f "$HOME/.local/bin/imgui-overlay" "$HOME/.local/bin/imgui-x11-overlay" \
+    "$APPS/imgui-x11-overlay.desktop" "$DESK/imgui-x11-overlay.desktop"
 update-desktop-database "$APPS" 2>/dev/null || true
 
-# Optional desktop icon.
-DESK="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
-if [ -d "$DESK" ]; then
-    cp "$APPS/imgui-x11-overlay.desktop" "$DESK/"
-    chmod +x "$DESK/imgui-x11-overlay.desktop"
-    gio set "$DESK/imgui-x11-overlay.desktop" metadata::trusted true 2>/dev/null || true
-fi
-echo "Installed. Start it from the app menu ('ImGui X11 Overlay') or the desktop icon."
-echo "Log: /tmp/imgui-x11-overlay-$(id -u).log"
+echo "Installed. Start it from the app menu ('ImGui Overlay')."
+echo "Log: /tmp/imgui-overlay-$(id -u).log"
