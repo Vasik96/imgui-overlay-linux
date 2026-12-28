@@ -6,7 +6,7 @@ It is Wayland-only; X11 is not supported.
 ## Requirements
 
 - A Wayland compositor with `wlr-layer-shell` (`zwlr_layer_shell_v1`). KDE Plasma, Sway,
-  Hyprland and other wlroots-based compositors have it. GNOME does not.
+  Hyprland and other wlroots-based compositors have it. GNOME does not (consider switching, as GNOME doesn't support standard protocols such as xdg-decoration (SSD)).
   Keyboard input to the overlay needs version 4 or newer of the protocol.
 - A Vulkan driver with Wayland surface support.
 - Rust/Cargo to build; `libxkbcommon`, `libwayland` and polkit (`pkexec`).
