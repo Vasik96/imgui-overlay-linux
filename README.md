@@ -28,8 +28,10 @@ A binary run from `target/` does not match it and gets the generic command promp
 - **Insert** shows or hides it, **End** quits (defaults).
 - The *Controls* window can be dragged, collapsed and clicked. Ctrl+click the slider to type
   a value.
-- Everything outside the interactive windows, including the info panel, is click-through.
-- The overlay can take keyboard focus while shown. Click an application to give it back.
+- While shown, the overlay takes the mouse on the whole screen, so games release the pointer.
+  Hidden, everything is click-through.
+- It takes keyboard focus only when you click into a text field, so a fullscreen game stays
+  focused. Hiding the overlay gives the focus back.
 - Clipboard copy/paste inside the overlay is not implemented.
 
 ## Hotkeys
@@ -43,10 +45,13 @@ them too.
 
 ## Monitors
 
-Pick under *Monitor* in the *Controls* window: automatic (the compositor chooses), one
-specific monitor, or all monitors, where windows can be dragged from one screen to another.
-The choice is saved. If the chosen monitor is unplugged, the automatic one is used until it
-returns.
+Pick under *Monitor* in the *Controls* window: the primary monitor (default), one specific
+monitor, or all monitors, where windows can be dragged from one screen to another. The choice
+is saved. If the chosen monitor is unplugged, the primary one is used until it returns.
+Switching monitors puts the windows back at their default positions.
+
+Only KDE reports a primary monitor. Elsewhere the default is shown as "Automatic" and the
+compositor picks.
 
 ## Focused window
 

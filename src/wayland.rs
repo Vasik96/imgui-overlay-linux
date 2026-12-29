@@ -46,6 +46,10 @@ use wayland_protocols::wp::{
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 
+use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1::{
+    self, KdeOutputOrderV1,
+};
+
 use crate::monitors::Choice;
 use crate::toplevel::Toplevels;
 
@@ -113,11 +117,19 @@ pub struct Overlay {
     /// Where the default window positions start: the leftmost covered monitor.
     pub home: (i32, i32),
     pub choice: Choice,
-    /// Monitors the current surfaces were made for.
-    layout: Vec<Monitor>,
+    /// Monitors and primary the current surfaces were made for.
+    layout: (Vec<Monitor>, Option<String>),
+    /// KDE's output priority list; the first entry is the primary monitor.
+    output_order: Vec<String>,
+    incoming_order: Vec<String>,
     /// Surfaces must be recreated (choice or monitors changed, or one was closed).
     pub rebuild: bool,
     pub visible: bool,
+    /// The overlay asked for the keyboard since it was last shown.
+    took_focus: bool,
+    /// Surfaces must be recreated to hand the keyboard back to the previous window.
+    pub release_focus: bool,
+    pointer_surface: usize,
 
     pointers: HashMap<wl_seat::WlSeat, ThemedPointer>,
     keyboards: HashMap<wl_seat::WlSeat, wl_keyboard::WlKeyboard>,
@@ -151,6 +163,8 @@ impl Overlay {
             .as_ref()
             .and_then(|_| globals.bind(qh, 1..=1, ()).ok());
         Toplevels::bind(globals, qh);
+        // Only KDE has a notion of a primary monitor.
+        let _: Result<KdeOutputOrderV1, _> = globals.bind(qh, 1..=1, ());
 
         Ok(Self {
             conn: conn.clone(),
@@ -168,9 +182,14 @@ impl Overlay {
             canvas: (0, 0),
             home: (0, 0),
             choice,
-            layout: Vec::new(),
+            layout: (Vec::new(), None),
+            output_order: Vec::new(),
+            incoming_order: Vec::new(),
             rebuild: false,
             visible: true,
+            took_focus: false,
+            release_focus: false,
+            pointer_surface: 0,
             pointers: HashMap::new(),
             keyboards: HashMap::new(),
             cursor: None,
@@ -203,9 +222,18 @@ impl Overlay {
         list
     }
 
+    /// The connected monitor KDE lists first, if the compositor tells.
+    pub fn primary(&self) -> Option<String> {
+        let monitors = self.monitors();
+        self.output_order
+            .iter()
+            .find(|name| monitors.iter().any(|m| &m.name == *name))
+            .cloned()
+    }
+
     /// Have the monitors changed since the surfaces were created?
     pub fn layout_changed(&self) -> bool {
-        self.monitors() != self.layout
+        (self.monitors(), self.primary()) != self.layout
     }
 
     fn output_named(&self, name: &str) -> Option<wl_output::WlOutput> {
@@ -220,19 +248,22 @@ impl Overlay {
     pub fn create_surfaces(&mut self) {
         self.surfaces.clear();
         self.release_input();
-        self.layout = self.monitors();
+        self.layout = (self.monitors(), self.primary());
         self.rebuild = false;
+        self.release_focus = false;
+        self.took_focus = false;
         self.canvas = (0, 0);
         self.home = (0, 0);
 
         match self.choice.clone() {
-            Choice::All if !self.layout.is_empty() => {
-                let monitors = self.layout.clone();
+            Choice::All if !self.layout.0.is_empty() => {
+                let (monitors, primary) = self.layout.clone();
                 let left = monitors.iter().map(|m| m.position.0).min().unwrap_or(0);
                 let top = monitors.iter().map(|m| m.position.1).min().unwrap_or(0);
                 for (i, m) in monitors.iter().enumerate() {
                     let origin = (m.position.0 - left, m.position.1 - top);
-                    if i == 0 {
+                    // Default window positions are on the primary monitor.
+                    if i == 0 || primary.as_ref() == Some(&m.name) {
                         self.home = origin;
                     }
                     self.canvas.0 = self.canvas.0.max(origin.0 + m.size.0);
@@ -241,12 +272,18 @@ impl Overlay {
                     self.add_surface(output.as_ref(), origin);
                 }
             }
-            Choice::Output(name) => {
-                // Unplugged: fall back without forgetting the choice.
-                let output = self.output_named(&name);
+            choice => {
+                // An unplugged monitor falls back without forgetting the choice.
+                let named = match choice {
+                    Choice::Output(name) => self.output_named(&name),
+                    _ => None,
+                };
+                let output = named.or_else(|| {
+                    self.primary()
+                        .and_then(|name| self.output_named(&name))
+                });
                 self.add_surface(output.as_ref(), (0, 0));
             }
-            _ => self.add_surface(None, (0, 0)),
         }
     }
 
@@ -334,18 +371,33 @@ impl Overlay {
     }
 
     fn apply_interactivity(&self) {
-        let value = if self.visible && self.on_demand_focus {
-            KeyboardInteractivity::OnDemand
-        } else {
-            KeyboardInteractivity::None
-        };
+        // Asking for the keyboard makes KWin activate the overlay, which unfocuses a
+        // fullscreen game and brings up the panel. So don't, until something needs typing.
         for s in &self.surfaces {
-            s.layer.set_keyboard_interactivity(value);
+            s.layer
+                .set_keyboard_interactivity(KeyboardInteractivity::None);
+        }
+    }
+
+    /// A text field is active: now the keyboard is needed. Applied by the next commit.
+    pub fn take_keyboard(&mut self) {
+        if self.took_focus || !self.visible || !self.on_demand_focus {
+            return;
+        }
+        if let Some(s) = self.surfaces.get(self.pointer_surface) {
+            s.layer
+                .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            self.took_focus = true;
         }
     }
 
     pub fn toggle_menu(&mut self) {
         self.visible = !self.visible;
+        // Only closing the focused surface makes the compositor return to the game.
+        if !self.visible && self.took_focus {
+            self.took_focus = false;
+            self.release_focus = true;
+        }
         self.apply_interactivity();
         if !self.visible {
             for i in 0..self.surfaces.len() {
@@ -505,6 +557,27 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for Overlay {
     }
 }
 
+impl Dispatch<KdeOutputOrderV1, ()> for Overlay {
+    fn event(
+        state: &mut Self,
+        _: &KdeOutputOrderV1,
+        event: kde_output_order_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            kde_output_order_v1::Event::Output { output_name } => {
+                state.incoming_order.push(output_name)
+            }
+            kde_output_order_v1::Event::Done => {
+                state.output_order = std::mem::take(&mut state.incoming_order)
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(Overlay: ignore WpViewporter);
 delegate_noop!(Overlay: ignore WpViewport);
 delegate_noop!(Overlay: ignore WpFractionalScaleManagerV1);
@@ -585,6 +658,7 @@ impl PointerHandler for Overlay {
             };
             // Surface to canvas coordinates. During a drag they may lie outside the
             // surface, which is what lets a window move onto the next monitor.
+            self.pointer_surface = i;
             let origin = self.surfaces[i].origin;
             let pos = [
                 event.position.0 as f32 + origin.0 as f32,

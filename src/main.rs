@@ -61,6 +61,9 @@ struct UiState {
     hotkeys: Hotkeys,
     monitors: Vec<Monitor>,
     choice: Choice,
+    primary: Option<String>,
+    /// Put the windows back at their default positions on the next frame.
+    reset_positions: bool,
     quit: bool,
 }
 
@@ -200,6 +203,7 @@ impl Painter {
         }
         let fps = 1.0 / self.frame_time.max(0.0001);
         self.ui.monitors = app.monitors();
+        self.ui.primary = app.primary();
 
         // Ask to be told when to draw the next frame. Committed by the present below.
         let surface = &mut app.surfaces[index];
@@ -223,14 +227,9 @@ impl Painter {
                 let ui = app.imgui.new_frame();
                 if visible {
                     build_ui(ui, ui_state, focus.as_ref(), fps, home, &mut rects);
-                    for r in &mut rects {
-                        r[0] -= origin.0;
-                        r[1] -= origin.1;
-                    }
-                    // Popups may extend past their window: take the whole screen meanwhile.
-                    if popup_open() {
-                        rects = vec![[0, 0, surface_size.0 as i32, surface_size.1 as i32]];
-                    }
+                    // Take the mouse on the whole screen while open: that is what makes a
+                    // game that captured the pointer let go of it, without losing focus.
+                    rects = vec![[0, 0, surface_size.0 as i32, surface_size.1 as i32]];
                     cursor = ui.mouse_cursor();
                 }
                 app.imgui.render();
@@ -241,6 +240,9 @@ impl Painter {
                 // Both are applied by the commit that presenting does.
                 app.set_input_rects(index, rects);
                 app.set_cursor(cursor_icon(cursor));
+                if app.imgui.io().want_text_input {
+                    app.take_keyboard();
+                }
                 Ok(())
             })?
         };
@@ -292,11 +294,6 @@ unsafe fn view_of_draw_data<'a>(
         }
     }
     &*(data as *const imgui::DrawData)
-}
-
-fn popup_open() -> bool {
-    let flags = sys::ImGuiPopupFlags_AnyPopupId | sys::ImGuiPopupFlags_AnyPopupLevel;
-    unsafe { sys::igIsPopupOpen(b"\0".as_ptr().cast(), flags as _) }
 }
 
 fn cursor_icon(cursor: Option<MouseCursor>) -> CursorIcon {
@@ -418,7 +415,11 @@ fn build_ui(
                 x: home.0 as f32 + 20.0,
                 y: home.1 as f32 + 280.0,
             },
-            Condition::FirstUseEver as sys::ImGuiCond,
+            if std::mem::take(&mut state.reset_positions) {
+                Condition::Always
+            } else {
+                Condition::FirstUseEver
+            } as sys::ImGuiCond,
             sys::ImVec2 { x: 0.0, y: 0.0 },
         );
         sys::igSetNextWindowBgAlpha(0.90);
@@ -456,13 +457,22 @@ fn build_ui(
         }
         ui.separator();
         ui.text("Monitor");
-        let mut options = vec![(Choice::Auto, "Automatic".to_string())];
+        let automatic = match &state.primary {
+            Some(name) => format!("Primary ({name})"),
+            None => "Automatic".to_string(),
+        };
+        let mut options = vec![(Choice::Auto, automatic)];
         for m in &state.monitors {
             options.push((Choice::Output(m.name.clone()), m.label.clone()));
         }
         options.push((Choice::All, "All monitors".to_string()));
+        // Something is always selected: an unplugged saved monitor shows as the fallback.
+        let shown = match &state.choice {
+            Choice::Output(name) if !state.monitors.iter().any(|m| &m.name == name) => Choice::Auto,
+            other => other.clone(),
+        };
         for (choice, label) in options {
-            if ui.radio_button_bool(&label, state.choice == choice) {
+            if ui.radio_button_bool(&label, shown == choice) {
                 state.choice = choice;
             }
         }
@@ -538,6 +548,8 @@ fn run() -> Result<()> {
             hotkeys: hotkeys.clone(),
             monitors: Vec::new(),
             choice,
+            primary: None,
+            reset_positions: false,
             quit: false,
         },
         text_scale,
@@ -560,12 +572,14 @@ fn run() -> Result<()> {
             monitors::save(uid, &app.choice);
             app.rebuild = true;
         }
-        if app.rebuild || app.layout_changed() {
+        let moved = app.rebuild || app.layout_changed();
+        if moved || app.release_focus {
             painter.gfx.clear(); // before the surfaces they draw to
             app.surfaces.clear();
             // Don't spin if the compositor keeps closing them.
             std::thread::sleep(Duration::from_millis(200));
             app.create_surfaces();
+            painter.ui.reset_positions = moved;
             continue;
         }
         if !app.visible {
