@@ -43,6 +43,8 @@ with Ctrl/Shift/Alt/Super if you like. Esc cancels. Bindings are saved per user 
 Keys are read from `/dev/input` and no device is grabbed, so the focused application receives
 them too.
 
+- This is also the reason it has to run as the root user as there is no wayland protocol for global hotkeys that is viable and adopted across major desktops
+
 ## Monitors
 
 Pick under *Monitor* in the *Controls* window: the primary monitor (default), one specific
